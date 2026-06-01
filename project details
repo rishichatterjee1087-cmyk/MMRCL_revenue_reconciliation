@@ -1,0 +1,460 @@
+# MMRCL Reconciliation Project Description
+
+## Project Overview
+
+This project reconciles MMRCL payment voucher Excel files against the main BookTicket export.
+
+The key business rule is:
+
+> Every nonblank `Ref. 1` transaction in the `SETTLED TRANSACTIONS` section of the payment voucher must appear in the final `Reconciled_Booked` output. Refund and chargeback sections are not part of booked reconciliation.
+
+For example, in `PV_MMRCL3V2_OPCIT2604029716932.xlsx`, the settled transactions are from Excel row 4 to row 13412, so the reconciliation output must use that settled `Ref. 1` range and ignore refund/chargeback rows below it.
+
+## 1. File List
+
+### `reconciliation_web_app.py`
+
+Main application file.
+
+This script runs a local web app where the user uploads:
+
+- A BookTicket Excel file
+- A Ref 1 / payment voucher Excel file
+
+The app compares the uploaded files and generates a reconciliation workbook inside `web_reconciliation_output`.
+
+### `BookTicket-2026-05-29.xlsx`
+
+Main/original BookTicket export.
+
+This is used as the reference source for checking whether the transaction IDs from the payment voucher exist in the booking system.
+
+Important columns include:
+
+- `ticket_no`
+- `status`
+- `trip_pass`
+- `amount`
+- `created_at`
+- `booking_time`
+- `valid_till`
+
+### `PV_MMRCL3V2_OPCIT2604029716932.xlsx`
+
+Payment voucher / settlement file.
+
+This file contains payment gateway transaction sections such as:
+
+- `SETTLED TRANSACTIONS`
+- `REFUND TRANSACTIONS`
+- `CHARGEBACK TRANSACTIONS`
+
+The reconciliation uses only the settled transaction table and specifically the `Ref. 1` column.
+
+### `compare_transactions.py`
+
+Older command-line comparison script.
+
+It compares two Excel files by transaction ID and exports common and different rows. It is useful for direct two-file comparisons but is not the main reconciliation web app.
+
+### `import pandas as pd.py`
+
+Experimental database-loading script.
+
+It demonstrates how Excel files could be loaded into PostgreSQL and compared using SQL joins. It is not used by the current web app.
+
+### `transaction_comparison_output/`
+
+Output folder from older/manual comparison scripts.
+
+It contains files such as:
+
+- `common_transactions.xlsx`
+- `different_transactions.xlsx`
+- `pv_bookticket_mqr_comparison.xlsx`
+- `pv_reconciled_booked_vs_nonbooked.xlsx`
+
+### `web_reconciliation_output/`
+
+Output folder from the web reconciliation app.
+
+Each successful run creates a result workbook with a name like:
+
+```text
+result-YYYYMMDD-HHMMSS-....xlsx
+```
+
+Generated workbooks contain:
+
+- `Summary`
+- `Reconciled_Booked`
+- `Status_Not_Booked`
+- `Missing_In_BookTicket`
+- `Status_Counts`
+
+### `__pycache__/`
+
+Automatically generated Python cache folder.
+
+These files are created by Python when scripts are run and are not part of the source logic.
+
+## 2. Application Functioning By Component
+
+### Component 1: Local Web Server
+
+Implemented in:
+
+```python
+ThreadingHTTPServer
+BaseHTTPRequestHandler
+```
+
+The web app runs locally at:
+
+```text
+http://127.0.0.1:8000
+```
+
+Its responsibilities are:
+
+- Displaying the upload form
+- Receiving uploaded Excel files
+- Running the reconciliation logic
+- Saving the generated workbook
+- Serving the workbook for download
+
+This is built using Python's standard library, so no external web framework such as Flask or Django is required.
+
+### Component 2: Upload Page
+
+Implemented inside:
+
+```python
+render_page()
+```
+
+This function returns the HTML and CSS for the browser page.
+
+The page contains two upload fields:
+
+- `BookTicket Excel`
+- `Ref 1 Excel`
+
+The page also displays final count cards after reconciliation:
+
+- Reconciled booked
+- Status not booked
+- Missing in BookTicket
+
+The frontend uses plain HTML and CSS.
+
+### Component 3: Multipart Upload Parser
+
+Implemented in:
+
+```python
+parse_multipart()
+```
+
+When files are submitted through the browser, they arrive as a multipart HTTP request.
+
+This function:
+
+- Reads the raw request body
+- Identifies file boundaries
+- Extracts uploaded file contents
+- Stores each uploaded file as bytes
+
+The app then passes those bytes directly into pandas for Excel processing.
+
+### Component 4: Excel Reader And Header Detection
+
+Implemented in:
+
+```python
+read_excel_with_required_columns()
+```
+
+Payment voucher files often do not have their table header on the first row. For example, the first few rows may contain a title such as `SETTLED TRANSACTIONS`.
+
+This function searches through:
+
+- Every sheet in the workbook
+- The first 10 possible header rows
+
+It looks for the required columns.
+
+For BookTicket files, required columns are:
+
+- `ticket_no`
+- `status`
+
+For Ref 1 / payment voucher files, required columns are:
+
+- `Ref. 1`
+- `Ref 1`
+- `reference 1`
+
+The function also reads selected optional columns so the output workbook contains useful details without loading unnecessary data.
+
+### Component 5: Header Normalization
+
+Implemented in:
+
+```python
+normalize_header()
+```
+
+This function standardizes column names before comparison.
+
+For example:
+
+```text
+Ref. 1
+Ref 1
+reference 1
+```
+
+can all be recognized after normalization.
+
+It works by:
+
+- Converting text to lowercase
+- Removing spaces, dots, and punctuation
+- Comparing simplified names
+
+This makes the app more tolerant of small column-name differences between Excel files.
+
+### Component 6: Transaction ID Normalization
+
+Implemented in:
+
+```python
+normalize_ticket_id()
+```
+
+This function cleans IDs before matching.
+
+It:
+
+- Converts empty or missing values to blank strings
+- Strips leading/trailing spaces
+- Removes trailing `.0` caused by Excel numeric formatting
+- Converts IDs to uppercase
+
+This prevents false mismatches caused by formatting differences.
+
+### Component 7: Settled Transaction Section Isolation
+
+Implemented in:
+
+```python
+keep_settled_transaction_section()
+```
+
+This is one of the most important parts of the reconciliation.
+
+The function keeps rows only until the next major section marker appears.
+
+Markers include:
+
+- `REFUND TRANSACTIONS`
+- `CHARGEBACK TRANSACTIONS`
+- `NOTES`
+
+Rows below those markers are excluded from booked reconciliation.
+
+This ensures that refund and chargeback rows are not accidentally counted as settled/booked transactions.
+
+### Component 8: Ref 1 Transaction Selection
+
+The app creates a normalized `transaction_id` from the voucher's `Ref. 1` column.
+
+The current rule is:
+
+```text
+Every nonblank Ref. 1 value in the settled section is included.
+```
+
+The app no longer restricts valid IDs to only `T123...` style ticket IDs.
+
+This matters because some valid settled transactions use IDs like:
+
+```text
+TP260355010997-56d7d5f2
+```
+
+These must also be reconciled.
+
+### Component 9: BookTicket Lookup Builder
+
+The app builds lookup IDs from the BookTicket file using:
+
+- `ticket_no`
+- `trip_pass`
+
+This is important because some settled voucher IDs match `ticket_no`, while others match `trip_pass`.
+
+The lookup process:
+
+1. Reads the BookTicket rows.
+2. Normalizes `ticket_no`.
+3. Normalizes `trip_pass` if present.
+4. Combines both lookup sources.
+5. Removes duplicate lookup IDs.
+
+This gives the app a wider and more accurate matching base.
+
+### Component 10: Merge / Reconciliation Logic
+
+The app performs a left merge from settled voucher transactions to BookTicket lookup rows.
+
+This means:
+
+- Every settled `Ref. 1` transaction remains in the output.
+- BookTicket data is added when a match exists.
+- Missing BookTicket matches can still be identified separately.
+
+Current rule:
+
+```text
+Reconciled_Booked = all settled Ref. 1 rows
+```
+
+Additional diagnostic sheets are still created:
+
+- `Missing_In_BookTicket`
+- `Status_Not_Booked`
+- `Status_Counts`
+
+This means the final reconciled count follows the settled transaction count, while diagnostics still show whether any records have unusual statuses or missing references.
+
+### Component 11: Status Diagnostics
+
+The app still reads the BookTicket `status` column.
+
+It uses this status only for diagnostics, not for reducing the reconciled booked count.
+
+Rows where BookTicket status is not `booked` are written to:
+
+```text
+Status_Not_Booked
+```
+
+The count of each non-booked status is written to:
+
+```text
+Status_Counts
+```
+
+This helps identify unusual BookTicket records without excluding settled transactions from the reconciliation total.
+
+### Component 12: Missing Transaction Diagnostics
+
+Rows from the settled voucher section that do not match either BookTicket `ticket_no` or `trip_pass` are written to:
+
+```text
+Missing_In_BookTicket
+```
+
+This sheet is useful for investigation, but those rows still remain part of the settled transaction reconciliation output.
+
+### Component 13: Output Workbook Generator
+
+Implemented using:
+
+```python
+pandas.ExcelWriter
+openpyxl
+```
+
+The app creates a downloadable workbook with these sheets:
+
+- `Summary`
+- `Reconciled_Booked`
+- `Status_Not_Booked`
+- `Missing_In_BookTicket`
+- `Status_Counts`
+
+The result workbook is saved in:
+
+```text
+web_reconciliation_output/
+```
+
+### Component 14: Download Handler
+
+The web server provides a download URL for the generated workbook.
+
+The app only allows result files matching the expected result filename pattern, which prevents arbitrary file downloads.
+
+## 3. Component List: Tools, Skills, And Languages Used
+
+### Programming Language
+
+- Python
+
+### Python Libraries
+
+- `pandas`
+- `openpyxl`
+- `html`
+- `io`
+- `re`
+- `uuid`
+- `datetime`
+- `http.server`
+- `pathlib`
+- `typing`
+
+### Frontend Technologies
+
+- HTML
+- CSS
+
+### File Formats
+
+- `.xlsx`
+- `.py`
+- `.md`
+
+### Application Type
+
+- Local web application
+- Excel reconciliation utility
+- Browser-based file upload tool
+
+### Data Processing Techniques
+
+- Excel parsing
+- Header-row detection
+- Column-name normalization
+- Transaction ID normalization
+- Section-marker detection
+- DataFrame filtering
+- DataFrame merging
+- Duplicate lookup removal
+- Multi-sheet Excel export
+
+### Older / Optional Technologies Present In The Project
+
+- SQLAlchemy
+- PostgreSQL concept
+- Command-line argument parsing with `argparse`
+
+These are present in older or experimental scripts but are not required by the current reconciliation web app.
+
+## Final Reconciliation Rule
+
+For every payment voucher:
+
+1. Find the sheet containing `Ref. 1`.
+2. Locate the transaction table.
+3. Keep rows in the settled transaction section only.
+4. Stop before `REFUND TRANSACTIONS`, `CHARGEBACK TRANSACTIONS`, or `NOTES`.
+5. Take every nonblank `Ref. 1` value.
+6. Match those IDs against BookTicket `ticket_no` and `trip_pass`.
+7. Write all settled `Ref. 1` rows to `Reconciled_Booked`.
+8. Write status and missing issues to separate diagnostic sheets.
+
+This ensures the final reconciled booked count follows the settled transactions in the voucher file.
